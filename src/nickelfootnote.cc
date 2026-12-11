@@ -66,16 +66,27 @@ QObject *(*WirelessManager_sharedInstance)();
 
 // hooked (originals, or the hook installed before ours)
 static void (*SelectionMenuController_setupMainOptions)(QObject *self);
-static QWidget *(*ReadingMenuView_ctor)(QWidget *self, QWidget *parent, QByteArray const *name, bool flag);
+using ReadingMenuCtorWithName = QWidget *(*)(QWidget *, QWidget *, QByteArray const *, bool);
+using ReadingMenuCtorLegacy = QWidget *(*)(QWidget *, QWidget *, bool);
+static ReadingMenuCtorWithName ReadingMenuView_ctor;
+static ReadingMenuCtorLegacy ReadingMenuView_ctor_legacy;
 
 static const char *const FEATURES[] = {"selection", "menu", "ask", nullptr};
 static int hook_log_budget = 20;
+
+// Legacy firmware does not expose all the long-press menu helpers.
+static bool selection_available() {
+    return SelectionMenuController_setupMainOptions &&
+           SelectionMenuController_menuView &&
+           SelectionMenuController_createMenuTextItem &&
+           SelectionMenuView_addMenuItem;
+}
 
 // Nickel clears and refills the selection menu every time it shows it.
 extern "C" __attribute__((visibility("default")))
 void _nfn_setupMainOptions(QObject *self) {
     SelectionMenuController_setupMainOptions(self);
-    bool active = !nfn_starting() && nfn_enabled("selection");
+    bool active = selection_available() && !nfn_starting() && nfn_enabled("selection");
     if (hook_log_budget > 0) {
         hook_log_budget--;
         nfn_log("hook: setupMainOptions controller=%p%s", (void*)self, active ? "" : " (passed through)");
@@ -90,19 +101,30 @@ void _nfn_setupMainOptions(QObject *self) {
 
 // ReadingMenuController::loadView builds a new ReadingMenuView each time the
 // reading menu opens.
-extern "C" __attribute__((visibility("default")))
-QWidget *_nfn_ReadingMenuView_ctor(QWidget *self, QWidget *parent, QByteArray const *name, bool flag) {
-    QWidget *ret = ReadingMenuView_ctor(self, parent, name, flag);
+static void reading_menu_constructed(QWidget *self) {
     bool active = !nfn_starting() && nfn_enabled("menu");
     if (hook_log_budget > 0) {
         hook_log_budget--;
         nfn_log("hook: ReadingMenuView ctor view=%p%s", (void*)self, active ? "" : " (passed through)");
     }
     if (!active)
-        return ret;
+        return;
     nfn_guard_enter("menu", "add button");
     Footnote::instance()->add_reading_menu_button(self);
     nfn_guard_leave("menu");
+}
+
+extern "C" __attribute__((visibility("default")))
+QWidget *_nfn_ReadingMenuView_ctor(QWidget *self, QWidget *parent, QByteArray const *name, bool flag) {
+    QWidget *ret = ReadingMenuView_ctor(self, parent, name, flag);
+    reading_menu_constructed(self);
+    return ret;
+}
+
+extern "C" __attribute__((visibility("default")))
+QWidget *_nfn_ReadingMenuView_ctor_legacy(QWidget *self, QWidget *parent, bool flag) {
+    QWidget *ret = ReadingMenuView_ctor_legacy(self, parent, flag);
+    reading_menu_constructed(self);
     return ret;
 }
 
@@ -124,13 +146,21 @@ static int nfn_init() {
     // No Qt objects or blocking work here: init runs while Qt is loading
     // plugins, early in Nickel's startup.
     const char *migrated = migrate_old_dir();
-    nfn_log("init: %s, selection hook %s", NFN_VERSION, SelectionMenuController_setupMainOptions ? "on" : "off");
+    nfn_log("init: %s, selection entry point %s", NFN_VERSION, selection_available() ? "on" : "off");
     if (migrated)
         nfn_log("%s", migrated);
     nfn_guard_init(FEATURES);
-    ReadingMenuView_ctor = reinterpret_cast<QWidget *(*)(QWidget*, QWidget*, QByteArray const*, bool)>(
+    ReadingMenuView_ctor = reinterpret_cast<ReadingMenuCtorWithName>(
         nfn_chain_hook("libnickel.so.1.0.0", "_ZN15ReadingMenuViewC1EP7QWidgetRK10QByteArrayb",
                         reinterpret_cast<void*>(_nfn_ReadingMenuView_ctor)));
+    if (!ReadingMenuView_ctor) {
+        // Clara HD firmware 4.38.23697 calls the two-argument constructor via its PLT.
+        ReadingMenuView_ctor_legacy = reinterpret_cast<ReadingMenuCtorLegacy>(
+            nfn_chain_hook("libnickel.so.1.0.0", "_ZN15ReadingMenuViewC1EP7QWidgetb",
+                            reinterpret_cast<void*>(_nfn_ReadingMenuView_ctor_legacy)));
+    }
+    nfn_log("init: reading menu hook %s", ReadingMenuView_ctor ? "with-name" :
+            (ReadingMenuView_ctor_legacy ? "legacy" : "unavailable"));
     nfn_log("init: done");
     return 0;
 }
@@ -163,9 +193,9 @@ static struct nh_dlsym FootnoteDlsym[] = {
     {.name = "_ZNK7Content5getIdEv",                             .out = nh_symoutptr(Content_getId), .desc = "book id", .optional = true},
     {.name = "_ZN10WebkitView12selectedTextEv",                  .out = nh_symoutptr(WebkitView_selectedText), .desc = "selected text", .optional = true},
     // selection menu
-    {.name = "_ZN23SelectionMenuController8menuViewEv",           .out = nh_symoutptr(SelectionMenuController_menuView)},
-    {.name = "_ZN23SelectionMenuController18createMenuTextItemEP7QWidgetRK7QString", .out = nh_symoutptr(SelectionMenuController_createMenuTextItem)},
-    {.name = "_ZN17SelectionMenuView11addMenuItemEP12MenuTextItem", .out = nh_symoutptr(SelectionMenuView_addMenuItem)},
+    {.name = "_ZN23SelectionMenuController8menuViewEv",           .out = nh_symoutptr(SelectionMenuController_menuView), .desc = "selection menu view", .optional = true},
+    {.name = "_ZN23SelectionMenuController18createMenuTextItemEP7QWidgetRK7QString", .out = nh_symoutptr(SelectionMenuController_createMenuTextItem), .desc = "selection create item", .optional = true},
+    {.name = "_ZN17SelectionMenuView11addMenuItemEP12MenuTextItem", .out = nh_symoutptr(SelectionMenuView_addMenuItem), .desc = "selection add item", .optional = true},
     // dialogs and widgets (the recipe NickelHardcover uses on this firmware)
     {.name = "_ZN25ConfirmationDialogFactory12showOKDialogERK7QStringS2_",    .out = nh_symoutptr(ConfirmationDialogFactory_showOKDialog)},
     {.name = "_ZN15N3DialogFactory9getDialogEP7QWidgetb",                    .out = nh_symoutptr(N3DialogFactory_getDialog)},
